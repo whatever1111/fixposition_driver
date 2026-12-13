@@ -2,7 +2,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
-project(fixposition_driver_lib VERSION 8.0.0 LANGUAGES CXX)
+project(fixposition_driver_lib VERSION 8.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wpedantic -Werror\
@@ -100,6 +100,9 @@ export(EXPORT ${PROJECT_NAME}-targets FILE ${CMAKE_CURRENT_BINARY_DIR}/${PROJECT
 # This plain CMake package does not define BUILD_TESTING, so the tests are only built on -DBUILD_TESTING=ON (ROS 2)
 if(BUILD_TESTING)
     enable_testing()
+    add_test(NAME ${PROJECT_NAME}_exact_version
+        COMMAND ${CMAKE_COMMAND} -DPROBE_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/test/version
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/test/version/probe.cmake)
     find_package(ament_cmake_gtest REQUIRED)
     ament_add_gtest(${PROJECT_NAME}_test test/fixposition_driver_test.cpp TIMEOUT 60)
     if(TARGET ${PROJECT_NAME}_test)
