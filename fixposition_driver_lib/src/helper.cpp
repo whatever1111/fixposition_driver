@@ -12,6 +12,7 @@
  */
 
 /* LIBC/STL */
+#include <cmath>
 #include <utility>
 
 /* EXTERNAL */
@@ -44,6 +45,12 @@ time::Time FpaGpsTimeToTime(const fpa::FpaGpsTime gps_time) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+static bool IsUnitQuaternion(const Eigen::Quaterniond& q) {
+    // FP_A transmits four components rounded to six decimal places.
+    constexpr double kNormTolerance = 2e-6;
+    return q.coeffs().allFinite() && std::abs(q.norm() - 1.0) <= kNormTolerance;
+}
+
 bool PoseWithCovData::SetFromFpaOdomPayload(const fpa::FpaOdomPayload& payload) {
     bool ok = true;
     if (payload.pos.valid) {
@@ -54,6 +61,9 @@ bool PoseWithCovData::SetFromFpaOdomPayload(const fpa::FpaOdomPayload& payload) 
     if (payload.orientation.valid) {
         orientation = {payload.orientation.values[0], payload.orientation.values[1], payload.orientation.values[2],
                        payload.orientation.values[3]};
+        if (!IsUnitQuaternion(orientation)) {
+            ok = false;
+        }
     } else {
         ok = false;
     }
@@ -137,12 +147,6 @@ bool OdometryData::SetFromFpaOdomPayload(const fpa::FpaOdomPayload& payload) {
         ok = false;
     }
 
-    // Reset fields if orientation is bad FIXME: why?
-    if ((std::fabs(pose.orientation.w()) < std::numeric_limits<double>::epsilon()) || pose.orientation.vec().isZero()) {
-        pose = PoseWithCovData();
-        twist = TwistWithCovData();
-    }
-
     valid = ok;
     return ok;
 }
@@ -151,7 +155,7 @@ bool OdometryData::SetFromFpaOdomPayload(const fpa::FpaOdomPayload& payload) {
 
 bool OdometryData::ConvertToEnu(const TfData& tf_ecef_enu0) {
     // Check that TF data is valid
-    if (!tf_ecef_enu0.valid) {
+    if (!valid || !tf_ecef_enu0.valid) {
         return false;
     }
 
@@ -163,19 +167,19 @@ bool OdometryData::ConvertToEnu(const TfData& tf_ecef_enu0) {
     // Extract data from the TF message (using the arrow operator)
     const Eigen::Vector3d t_ecef_enu0 = tf_ecef_enu0.translation;
     const Eigen::Quaterniond q_ecef_enu0 = tf_ecef_enu0.rotation;
-    const Eigen::Matrix3d rot_ecef_enu0 = q_ecef_enu0.toRotationMatrix();
+    const Eigen::Matrix3d rot_enu_ecef = trafo::RotEnuEcef(t_ecef_enu0);
 
     // Convert position in ECEF into position in ENU
-    const Eigen::Vector3d t_enu_body =
-        fpsdk::common::trafo::TfEnuEcef(t_ecef_body, fpsdk::common::trafo::TfWgs84LlhEcef(t_ecef_enu0));
+    const Eigen::Vector3d t_enu_body = rot_enu_ecef * (t_ecef_body - t_ecef_enu0);
     const Eigen::Quaterniond q_enu_body = q_ecef_enu0.inverse() * q_ecef_body;
 
     // Convert covariance matrix to ENU
     Eigen::Matrix<double, 6, 6> cov_enu = Eigen::Matrix<double, 6, 6>::Zero();
-    cov_enu.topLeftCorner(3, 3) = rot_ecef_enu0 * cov_ecef.topLeftCorner(3, 3) * rot_ecef_enu0.transpose();
-    cov_enu.bottomRightCorner(3, 3) = rot_ecef_enu0 * cov_ecef.bottomRightCorner(3, 3) * rot_ecef_enu0.transpose();
+    cov_enu.topLeftCorner(3, 3) = rot_enu_ecef * cov_ecef.topLeftCorner(3, 3) * rot_enu_ecef.transpose();
+    cov_enu.bottomRightCorner(3, 3) = rot_enu_ecef * cov_ecef.bottomRightCorner(3, 3) * rot_enu_ecef.transpose();
 
     // Repopulate odometry data
+    frame_id = ODOMENU_FRAME_ID;
     pose.position = t_enu_body;
     pose.orientation = q_enu_body;
     pose.cov = cov_enu;
@@ -217,8 +221,7 @@ bool TfData::SetFromFpaTfPayload(const fpa::FpaTfPayload& payload) {
         ok = false;
     }
 
-    // Check if TF is valid FIXME: Why?
-    if ((std::fabs(rotation.w()) < std::numeric_limits<double>::epsilon()) || rotation.vec().isZero()) {
+    if (!IsUnitQuaternion(rotation)) {
         ok = false;
     }
 

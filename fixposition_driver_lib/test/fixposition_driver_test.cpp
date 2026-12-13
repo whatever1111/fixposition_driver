@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -38,6 +39,38 @@ namespace {
 
 using fixposition::DriverParams;
 using fixposition::FixpositionDriver;
+
+TEST(OdometryTest, AcceptsUnitRotationsAndRejectsInvalidQuaternions) {
+    namespace fpa = fpsdk::common::parser::fpa;
+    fpa::FpaOdomenuPayload payload;
+    payload.msg_type_ = fpa::FpaMessageType::ODOMENU;
+    payload.gps_time.week = {true, 2342};
+    payload.gps_time.tow = {true, 321247.35};
+    payload.pos = {true, {3, 4, 5}};
+    payload.vel = {true, {1, 2, 3}};
+    payload.rot = {true, {4, 5, 6}};
+    payload.pos_cov = {true, {1, 4, 9, 0, 0, 0}};
+    payload.orientation_cov = {true, {2, 3, 4, 0, 0, 0}};
+    payload.vel_cov = {true, {4, 5, 6, 0, 0, 0}};
+    fixposition::OdometryData data;
+    for (const double w : {1.0, 0.0}) {
+        payload.orientation = {true, {w, 0, 0, 1 - w}};
+        ASSERT_TRUE(data.SetFromFpaOdomPayload(payload));
+        EXPECT_TRUE(data.valid && data.pose.valid && data.twist.valid);
+        EXPECT_EQ(data.pose.position, Eigen::Vector3d(3, 4, 5));
+        EXPECT_EQ(data.twist.linear, Eigen::Vector3d(1, 2, 3));
+        EXPECT_EQ(data.twist.angular, Eigen::Vector3d(4, 5, 6));
+        EXPECT_EQ(data.pose.cov, fixposition::BuildCovMat6D(1, 4, 9, 0, 0, 0, 2, 3, 4, 0, 0, 0));
+        EXPECT_EQ(data.twist.cov, fixposition::BuildCovMat6D(4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0));
+    }
+    for (const double w :
+         {0.0, 2.0, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()}) {
+        payload.orientation = {true, {w, 0, 0, 0}};
+        EXPECT_FALSE(data.SetFromFpaOdomPayload(payload));
+        EXPECT_FALSE(data.valid);
+        EXPECT_FALSE(data.pose.valid);
+    }
+}
 
 // The production driver, with its protected connection methods made callable. Nothing is overridden.
 class TestDriver : public FixpositionDriver {
