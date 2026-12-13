@@ -16,8 +16,10 @@
 
 /* LIBC/STL */
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -77,6 +79,9 @@ class FixpositionDriver : private boost::noncopyable {
      * @brief Stop the worker thread and disconnect from sensor
      */
     void StopDriver();
+
+    //! Called by the worker before the first read of each connection. Set before StartDriver().
+    void SetConnectionObserver(std::function<void()> observer);
 
     //
     // ----- Methods for observing messages received from the sensor -----
@@ -199,19 +204,25 @@ class FixpositionDriver : private boost::noncopyable {
     /**
      * @brief Write data
      *
-     * @param[in]  bu f  Buffer to the data
+     * @param[in]  buf   Buffer to the data
      * @param[in]  size  Size of the data
+     * @param[in]  generation  Connection at the start of the send operation
      *
      * @returns true if the data was sent, false otherwise
      */
-    virtual bool Write(const uint8_t* buf, const std::size_t size);
+    virtual bool Write(const uint8_t* buf, std::size_t size, uint64_t generation);
 
    private:
     // Sensor connection
     bool ConnectTcp(const std::string& ip, const int port);      //!< Connect() for TCP
-    void DisconnectTcp();                                        //!< Disconnect() for TCP
     bool ConnectSerial(const std::string& dev, const int baud);  //!< Connect() for serial
-    void DisconnectSerial();                                     //!< Disconnect() for serial
+    bool PublishConnection(int fd, bool serial);
+    // Only the worker reads and replaces an active connection. Stop joins it before closing.
+    // Lock order: lifecycle_mutex_ -> connection_mutex_. Never hold connection_mutex_ across join.
+    std::mutex lifecycle_mutex_;
+    mutable std::mutex connection_mutex_;
+    std::atomic<uint64_t> generation_{0};
+    std::atomic<bool> stopping_{false};
     bool serial_ = false;                                        //!< Serial (true) or TCP client (false)
     int sensor_fd_ = -1;                                         //!< TCP or serial file descriptor
     std::string sensor_name_;                                    //!< Name of the sensor, for debugging
@@ -220,7 +231,10 @@ class FixpositionDriver : private boost::noncopyable {
 
     // Worker thread
     fpsdk::common::parser::Parser parser_;  //!< Protocol parser for incoming messages
+    uint64_t raw_sequence_ = 0;
+    std::function<void()> connection_observer_;
     fpsdk::common::thread::Thread worker_;  //!< Worker thread handle
+    bool worker_started_ = false;           //!< Join even if the worker has already returned
     bool Worker();                          //!< Worker thread
 
     // Observers for received messages

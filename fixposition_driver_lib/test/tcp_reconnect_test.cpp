@@ -12,13 +12,16 @@
  */
 
 /* LIBC/STL */
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 /* EXTERNAL */
 #include <arpa/inet.h>
@@ -40,6 +43,50 @@ const std::string CORRIMU_FRAME =
 // Hang protection only; receiving data or a connection wakes the waits immediately.
 constexpr int WAIT_TIMEOUT_MS = 10000;
 
+// Observe real transport boundaries. Only pause the first write, after the sender took its generation.
+class GatedDriver : public fixposition::FixpositionDriver {
+   public:
+    using FixpositionDriver::FixpositionDriver;
+    std::promise<void> queued;
+    std::promise<void> resume;
+    std::promise<void> timeout_after_data;
+    std::promise<void> reconnected;
+    int probe[2] = {-1, -1};
+    std::atomic<bool> reuse_fd{false};
+
+    bool Write(const uint8_t* buf, std::size_t size, uint64_t generation) override {
+        if (buf[0] == 'A') {
+            queued.set_value();
+            if (resume.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                return false;
+            }
+        }
+        return FixpositionDriver::Write(buf, size, generation);
+    }
+
+    void Disconnect() override {
+        FixpositionDriver::Disconnect();
+        if (reuse_fd && probe[0] < 0) {
+            EXPECT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, probe), 0);
+        }
+    }
+
+    std::size_t Read(uint8_t* buf, std::size_t size, int timeout) override {
+        const auto count = FixpositionDriver::Read(buf, size, timeout);
+        if (count > 0) {
+            saw_data_ = true;
+        } else if (saw_data_ && IsConnected() && !saw_timeout_) {
+            saw_timeout_ = true;
+            timeout_after_data.set_value();
+        }
+        return count;
+    }
+
+   private:
+    bool saw_data_ = false;
+    bool saw_timeout_ = false;
+};
+
 class TcpReconnectTest : public ::testing::Test {
    protected:
     void SetUp() override {
@@ -57,20 +104,43 @@ class TcpReconnectTest : public ::testing::Test {
         fixposition::DriverParams params;
         params.stream_ = "tcpcli://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
         params.reconnect_delay_ = 0.01;
-        driver_ = std::make_unique<fixposition::FixpositionDriver>(params);
+        driver_ = std::make_unique<GatedDriver>(params);
+        driver_->SetConnectionObserver([this] {
+            if (++connections_ == 2) {
+                driver_->reconnected.set_value();
+            }
+        });
+        driver_->AddFpaObserver("FP_A-CORRIMU", [this](const auto& payload) {
+            const auto& imu = dynamic_cast<const fpsdk::common::parser::fpa::FpaCorrimuPayload&>(payload);
+            std::lock_guard<std::mutex> lock(mutex_);
+            imu_x_.push_back(imu.acc.values[0]);
+        });
         driver_->AddRawObserver([this](const fpsdk::common::parser::ParserMsg& msg) {
+            EXPECT_EQ(msg.seq_, ++sequence_);
             if (std::string(msg.data_.begin(), msg.data_.end()) == CORRIMU_FRAME) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++frames_received_;
                 received_.notify_one();
             }
         });
+        // Reserve and release the lowest fd immediately before the driver's socket().
+        expected_fd_ = socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(expected_fd_, 0);
+        close(expected_fd_);
         ASSERT_TRUE(driver_->StartDriver());
     }
 
     void TearDown() override {
         // Join the worker before destroying any state captured by its observer.
-        driver_.reset();
+        if (driver_) {
+            driver_->StopDriver();
+            for (const int fd : driver_->probe) {
+                if (fd >= 0) {
+                    close(fd);
+                }
+            }
+            driver_.reset();
+        }
         if (sensor_fd_ >= 0) {
             close(sensor_fd_);
         }
@@ -87,9 +157,9 @@ class TcpReconnectTest : public ::testing::Test {
         ASSERT_GE(sensor_fd_, 0) << std::strerror(errno);
     }
 
-    void SendFrame() {
-        ASSERT_EQ(send(sensor_fd_, CORRIMU_FRAME.data(), CORRIMU_FRAME.size(), MSG_DONTWAIT | MSG_NOSIGNAL),
-                  static_cast<ssize_t>(CORRIMU_FRAME.size()))
+    void SendFrame(const std::string& data = CORRIMU_FRAME) {
+        ASSERT_EQ(send(sensor_fd_, data.data(), data.size(), MSG_DONTWAIT | MSG_NOSIGNAL),
+                  static_cast<ssize_t>(data.size()))
             << std::strerror(errno);
     }
 
@@ -104,8 +174,64 @@ class TcpReconnectTest : public ::testing::Test {
     std::mutex mutex_;
     std::condition_variable received_;
     std::size_t frames_received_ = 0;  // Guarded by mutex_.
-    std::unique_ptr<fixposition::FixpositionDriver> driver_;
+    std::unique_ptr<GatedDriver> driver_;
+    std::vector<double> imu_x_;
+    int expected_fd_ = -1;
+    int connections_ = 0;
+    uint64_t sequence_ = 0;
 };
+
+TEST_F(TcpReconnectTest, QueuedWriteCannotCrossFinOrReusedDescriptor) {
+    ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());
+    driver_->reuse_fd = true;
+    auto sender = std::async(std::launch::async, [this] {
+        const uint8_t old = 'A';
+        driver_->SendCorrectionData(&old, 1);
+    });
+    ASSERT_EQ(driver_->queued.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_EQ(shutdown(sensor_fd_, SHUT_WR), 0);
+    ASSERT_EQ(driver_->reconnected.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    close(sensor_fd_);
+    ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());
+    ASSERT_EQ(driver_->probe[0], expected_fd_);
+    driver_->resume.set_value();
+    sender.get();
+    const uint8_t fresh = 'B';
+    driver_->SendCorrectionData(&fresh, 1);
+    pollfd pending{sensor_fd_, POLLIN, 0};
+    ASSERT_EQ(poll(&pending, 1, WAIT_TIMEOUT_MS), 1);
+    uint8_t data[2]{};
+    ASSERT_EQ(recv(sensor_fd_, data, sizeof(data), MSG_DONTWAIT), 1);
+    EXPECT_EQ(data[0], fresh);
+    EXPECT_EQ(recv(driver_->probe[1], data, sizeof(data), MSG_DONTWAIT), -1);
+    EXPECT_EQ(errno, EAGAIN);
+}
+
+const std::string PREFIX = "$FP,CORRIMU,2,2438,501103.343301,";
+const std::string SUFFIX = "0.948521,-0.042478,9.816407,0.000228,0.000063,0.000091,1,1,*55\r\n";
+
+TEST_F(TcpReconnectTest, DropsPartialFrameAcrossConnections) {
+    ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());
+    ASSERT_NO_FATAL_FAILURE(SendFrame(PREFIX));
+    ASSERT_EQ(shutdown(sensor_fd_, SHUT_WR), 0);
+    close(sensor_fd_);
+    sensor_fd_ = -1;
+    ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());
+    ASSERT_NO_FATAL_FAILURE(SendFrame(SUFFIX + CORRIMU_FRAME));
+    ASSERT_TRUE(WaitForFrames(1));
+    std::lock_guard<std::mutex> lock(mutex_);
+    EXPECT_EQ(imu_x_, (std::vector<double>{0.148529}));
+}
+
+TEST_F(TcpReconnectTest, KeepsPartialFrameAcrossReadTimeout) {
+    ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());
+    ASSERT_NO_FATAL_FAILURE(SendFrame(PREFIX));
+    ASSERT_EQ(driver_->timeout_after_data.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    ASSERT_NO_FATAL_FAILURE(SendFrame(SUFFIX + CORRIMU_FRAME));
+    ASSERT_TRUE(WaitForFrames(1));
+    std::lock_guard<std::mutex> lock(mutex_);
+    EXPECT_EQ(imu_x_, (std::vector<double>{0.948521, 0.148529}));
+}
 
 TEST_F(TcpReconnectTest, ReconnectsAfterOrderlyPeerClose) {
     ASSERT_NO_FATAL_FAILURE(AcceptSensorConnection());

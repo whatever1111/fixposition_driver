@@ -16,10 +16,12 @@
 #include <cstring>
 #include <functional>
 #include <stdexcept>
+#include <utility>
 
 /* EXTERNAL */
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <unistd.h>
 
 #include <fpsdk_common/logging.hpp>
 #include <fpsdk_common/parser/fpa.hpp>
@@ -48,7 +50,7 @@ FixpositionDriver::~FixpositionDriver() { StopDriver(); }
 // ---------------------------------------------------------------------------------------------------------------------
 
 bool FixpositionDriver::Connect() {
-    if (sensor_fd_ >= 0) {
+    if (IsConnected()) {
         WARNING("Already connected to sensor");
         return true;
     }
@@ -57,7 +59,6 @@ bool FixpositionDriver::Connect() {
         const auto parts = string::StrSplit(params_.stream_.substr(9), ":");
         int port = 0;
         if ((parts.size() == 2) && !parts[0].empty() && !parts[1].empty() && string::StrToValue(parts[1], port)) {
-            serial_ = false;
             INFO("Connecting to %s", params_.stream_.c_str());
             return ConnectTcp(parts[0], port);
         }
@@ -65,7 +66,6 @@ bool FixpositionDriver::Connect() {
         const auto parts = string::StrSplit(params_.stream_.substr(9), ":");
         int baudrate = 0;
         if ((parts.size() == 2) && !parts[0].empty() && !parts[1].empty() && string::StrToValue(parts[1], baudrate)) {
-            serial_ = true;
             INFO("Connecting to %s", params_.stream_.c_str());
             return ConnectSerial(parts[0], baudrate);
         }
@@ -76,53 +76,76 @@ bool FixpositionDriver::Connect() {
 }
 
 void FixpositionDriver::Disconnect() {
-    if (IsConnected()) {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (sensor_fd_ >= 0) {
         INFO("Disconnecting from %s", params_.stream_.c_str());
         if (serial_) {
-            DisconnectSerial();
-        } else {
-            DisconnectTcp();
+            tcsetattr(sensor_fd_, TCSANOW, &options_save_);
         }
+        close(sensor_fd_);
         sensor_fd_ = -1;
     }
 }
 
-bool FixpositionDriver::IsConnected() const { return sensor_fd_ >= 0; }
+bool FixpositionDriver::IsConnected() const {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    return sensor_fd_ >= 0;
+}
+
+bool FixpositionDriver::PublishConnection(int fd, bool serial) {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (stopping_ || sensor_fd_ >= 0) {
+        if (serial) {
+            tcsetattr(fd, TCSANOW, &options_save_);
+        }
+        close(fd);
+        return false;
+    }
+    serial_ = serial;
+    sensor_fd_ = fd;
+    poll_fds_[0] = {fd, POLLIN | POLLERR | POLLHUP, 0};
+    ++generation_;
+    INFO("Connected to %s", params_.stream_.c_str());
+    return true;
+}
 
 bool FixpositionDriver::ConnectTcp(const std::string& ip, const int port) {
-    DisconnectTcp();
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
         WARNING("Failed connecting to %s: %s", params_.stream_.c_str(), string::StrError(errno).c_str());
         return false;
     }
 
-    struct sockaddr_in server_address;
+    struct sockaddr_in server_address{};
     server_address.sin_family = AF_INET;
-    server_address.sin_addr.s_addr = INADDR_ANY;
     server_address.sin_addr.s_addr = inet_addr(ip.c_str());
     server_address.sin_port = htons(port);
 
-    const int res = connect(fd, (struct sockaddr*)&server_address, sizeof server_address);
-
-    if (res != 0) {
-        WARNING("Failed connecting to %s: %s", params_.stream_.c_str(), string::StrError(errno).c_str());
+    int error = connect(fd, reinterpret_cast<sockaddr*>(&server_address), sizeof(server_address)) == 0 ? 0 : errno;
+    if (error == EINPROGRESS) {
+        // Bound cancellation latency independently of the kernel SYN retry timeout.
+        constexpr int kStopCheckMs = 25;
+        pollfd pending{fd, POLLOUT, 0};
+        while (!stopping_) {
+            const int res = poll(&pending, 1, kStopCheckMs);
+            if (res == 0 || (res < 0 && errno == EINTR)) {
+                continue;
+            }
+            socklen_t length = sizeof(error);
+            if (res < 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0) {
+                error = errno;
+            }
+            break;
+        }
+    }
+    if (error != 0) {
+        if (!stopping_) {
+            WARNING("Failed connecting to %s: %s", params_.stream_.c_str(), string::StrError(error).c_str());
+        }
         close(fd);
         return false;
     }
-
-    INFO("Connected to %s", params_.stream_.c_str());
-    sensor_fd_ = fd;
-    poll_fds_[0].fd = fd;
-    poll_fds_[0].events = POLLIN | POLLERR | POLLHUP;
-    return true;
-}
-
-void FixpositionDriver::DisconnectTcp() {
-    if (sensor_fd_ >= 0) {
-        close(sensor_fd_);
-    }
+    return PublishConnection(fd, false);
 }
 
 #ifndef B460800
@@ -151,8 +174,6 @@ bool FixpositionDriver::ConnectSerial(const std::string& dev, const int baud) {
             return false;
     }
 
-    DisconnectSerial();
-
     int fd = open(dev.c_str(), O_RDWR | O_NOCTTY);
 
     if (fd == -1) {
@@ -178,18 +199,7 @@ bool FixpositionDriver::ConnectSerial(const std::string& dev, const int baud) {
     cfsetospeed(&options, speed); /* baud rate */
     tcsetattr(fd, TCSANOW, &options);
 
-    INFO("Connected to %s", params_.stream_.c_str());
-    sensor_fd_ = fd;
-    poll_fds_[0].fd = fd;
-    poll_fds_[0].events = POLLIN | POLLERR | POLLHUP;
-    return true;
-}
-
-void FixpositionDriver::DisconnectSerial() {
-    if (sensor_fd_ >= 0) {
-        tcsetattr(sensor_fd_, TCSANOW, &options_save_);
-        close(sensor_fd_);
-    }
+    return PublishConnection(fd, true);
 }
 
 std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const int timeout) {
@@ -243,17 +253,17 @@ std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const 
     return 0;
 }
 
-bool FixpositionDriver::Write(const uint8_t* buf, const std::size_t size) {
-    if (!IsConnected()) {
-        WARNING_THR(1000, "no connection, cannot write");
-        return 0;
+bool FixpositionDriver::Write(const uint8_t* buf, const std::size_t size, const uint64_t generation) {
+    std::lock_guard<std::mutex> lock(connection_mutex_);
+    if (stopping_ || sensor_fd_ < 0 || generation != generation_) {
+        return false;
     }
 
     int res = 0;
     if (serial_) {
         res = write(this->sensor_fd_, buf, size);
     } else {
-        res = send(this->sensor_fd_, buf, size, MSG_DONTWAIT);
+        res = send(this->sensor_fd_, buf, size, MSG_DONTWAIT | MSG_NOSIGNAL);
     }
     if (res < 0) {
         WARNING("send/write fail: %s", string::StrError(errno).c_str());
@@ -264,21 +274,47 @@ bool FixpositionDriver::Write(const uint8_t* buf, const std::size_t size) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
-bool FixpositionDriver::StartDriver() { return Connect() && worker_.Start(); }
+bool FixpositionDriver::StartDriver() {
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (worker_started_) {
+        return false;
+    }
+    stopping_ = false;
+    worker_started_ = Connect() && !stopping_ && worker_.Start();
+    return worker_started_;
+}
 
 void FixpositionDriver::StopDriver() {
-    if (worker_.GetStatus() == worker_.Status::RUNNING) {
+    {
+        std::lock_guard<std::mutex> lock(connection_mutex_);
+        stopping_ = true;
+    }
+    std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
+    if (worker_started_) {
         worker_.Stop();
+        worker_started_ = false;
     }
     Disconnect();
+}
+
+void FixpositionDriver::SetConnectionObserver(std::function<void()> observer) {
+    connection_observer_ = std::move(observer);
 }
 
 bool FixpositionDriver::Worker() {
     INFO("Driver running...");
 
-    while (!worker_.ShouldAbort()) {
+    bool new_connection = true;
+    while (!worker_.ShouldAbort() && !stopping_) {
         // While we're connected to the sensor...
         if (IsConnected()) {
+            if (new_connection) {
+                parser_.Reset();
+                if (connection_observer_) {
+                    connection_observer_();
+                }
+                new_connection = false;
+            }
             // Read more data from sensor and feed the parser
             uint8_t buf[parser::MAX_ADD_SIZE];
             const std::size_t size = Read(buf, sizeof(buf), 337);
@@ -294,6 +330,7 @@ bool FixpositionDriver::Worker() {
             // Process received message(s)
             parser::ParserMsg msg;
             while (parser_.Process(msg)) {
+                msg.seq_ = ++raw_sequence_;
                 IF_TRACE(msg.MakeInfo());
                 TRACE("received %s %" PRIuMAX " -- %s", msg.name_.c_str(), msg.data_.size(), msg.info_.c_str());
                 switch (msg.proto_) {
@@ -315,10 +352,10 @@ bool FixpositionDriver::Worker() {
         // Reconnect after some time...
         else {
             INFO("Reconnecting in %.1f seconds...", params_.reconnect_delay_);
-            if (worker_.Sleep(params_.reconnect_delay_ * 1000) == WaitRes::WOKEN) {
+            if (worker_.Sleep(params_.reconnect_delay_ * 1000) == WaitRes::WOKEN || stopping_) {
                 break;
             }
-            Connect();
+            new_connection = Connect();
         }
     }
     return true;
@@ -483,9 +520,10 @@ void FixpositionDriver::RemoveRawObservers() { raw_observers_.clear(); }
 // ---------------------------------------------------------------------------------------------------------------------
 
 void FixpositionDriver::SendCorrectionData(const uint8_t* msg, const std::size_t size) {
+    const auto generation = generation_.load();
     // TODO: Check that RTCM message is valid. Maybe run the data through a Parser?
     TRACE("Send correction data (%" PRIuMAX " bytes)", size);
-    if (!Write(msg, size)) {
+    if (!Write(msg, size, generation)) {
         WARNING_THR(1000, "Failed sending correction data");
     }
 }
@@ -493,6 +531,7 @@ void FixpositionDriver::SendCorrectionData(const uint8_t* msg, const std::size_t
 // ---------------------------------------------------------------------------------------------------------------------
 
 void FixpositionDriver::SendWheelspeedData(const std::vector<WheelSpeedData>& data) {
+    const auto generation = generation_.load();
     TRACE("Send wheelspeed data (#data=%" PRIuMAX ")", data.size());
 
     uint8_t payload[fpb::FP_B_MEASUREMENTS_HEAD_SIZE +
@@ -547,7 +586,7 @@ void FixpositionDriver::SendWheelspeedData(const std::vector<WheelSpeedData>& da
 
     std::vector<uint8_t> message;
     if (parser::fpb::FpbMakeMessage(message, parser::fpb::FP_B_MEASUREMENTS_MSGID, 0, payload, payload_size)) {
-        if (!Write(message.data(), message.size())) {
+        if (!Write(message.data(), message.size(), generation)) {
             WARNING_THR(1000, "Failed sending FP_B-MEASUREMENTS message");
         }
     } else {
