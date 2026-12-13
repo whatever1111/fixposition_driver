@@ -46,15 +46,15 @@ include_directories(
   ${fpsdk_common_INLCUDE_DIRS}
 )
 
-add_executable(
-  ${PROJECT_NAME}_exec
+add_library(
+  ${PROJECT_NAME}_node STATIC
   src/fixposition_driver_node.cpp
   src/params.cpp
   src/data_to_ros2.cpp
   src/qos.cpp
 )
 
-target_link_libraries(${PROJECT_NAME}_exec
+target_link_libraries(${PROJECT_NAME}_node PUBLIC
   ${fixposition_driver_lib_LIBRARIES}
   ${rtcm_msgs_LIBRARIES}
   ${Boost_LIBRARIES}
@@ -74,6 +74,9 @@ target_link_libraries(${PROJECT_NAME}_exec
   ${tf2_geometry_msgs_TARGETS}
   pthread
 )
+
+add_executable(${PROJECT_NAME}_exec src/main.cpp)
+target_link_libraries(${PROJECT_NAME}_exec PRIVATE ${PROJECT_NAME}_node)
 
 install(DIRECTORY include/
   DESTINATION .
@@ -98,6 +101,10 @@ if(BUILD_TESTING)
   ament_add_gtest(${PROJECT_NAME}_qos_test test/qos_test.cpp src/qos.cpp SKIP_LINKING_MAIN_LIBRARIES TIMEOUT 60)
   if(TARGET ${PROJECT_NAME}_qos_test)
     ament_target_dependencies(${PROJECT_NAME}_qos_test rclcpp fixposition_driver_msgs)
+  endif()
+  ament_add_gtest(${PROJECT_NAME}_node_test test/node_test.cpp TIMEOUT 90)
+  if(TARGET ${PROJECT_NAME}_node_test)
+    target_link_libraries(${PROJECT_NAME}_node_test ${PROJECT_NAME}_node)
   endif()
 endif()
 

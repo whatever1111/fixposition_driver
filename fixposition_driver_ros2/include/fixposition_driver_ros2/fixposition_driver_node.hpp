@@ -63,6 +63,7 @@ class FixpositionDriverNode {
     void StopNode();
 
    private:
+    friend class DriverNodeTest;
     std::shared_ptr<rclcpp::Node> nh_;  //!< Node handle
     DriverParams params_;               //!< Sensor/driver parameters
     rclcpp::Logger logger_;             //!< Logger

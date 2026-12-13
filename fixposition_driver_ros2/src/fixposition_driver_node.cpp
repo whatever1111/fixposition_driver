@@ -16,12 +16,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <future>
 #include <memory>
 #include <vector>
 
 /* EXTERNAL */
-#include <fpsdk_common/app.hpp>
 #include <fpsdk_common/logging.hpp>
 #include <fpsdk_common/parser/fpa.hpp>
 #include <fpsdk_common/parser/nmea.hpp>
@@ -55,7 +53,7 @@ FixpositionDriverNode::FixpositionDriverNode(std::shared_ptr<rclcpp::Node> nh,
                 imu_qos_settings_.get_rmw_qos_profile().depth);
 }
 
-FixpositionDriverNode::~FixpositionDriverNode() {}
+FixpositionDriverNode::~FixpositionDriverNode() { driver_.StopDriver(); }
 
 // ---------------------------------------------------------------------------------------------------------------------
 
@@ -75,6 +73,19 @@ FixpositionDriverNode::~FixpositionDriverNode() {}
 
 bool FixpositionDriverNode::StartNode() {
     RCLCPP_INFO(logger_, "Starting...");
+
+    driver_.SetConnectionObserver([this]() {
+        // Runs on the dispatch thread before any bytes from the new sensor session.
+        fusion_epoch_data_ = FusionEpochData();
+        nmea_epoch_data_ = NmeaEpochData(params_.nmea_epoch_);
+        jump_detector_ = JumpDetector();
+        ecef_enu0_tf_.reset();
+        std::lock_guard<std::mutex> lock(tfs_.mutex_);
+        tfs_.ecef_enu0_.reset();
+        tfs_.poi_poish_.reset();
+        tfs_.ecef_poish_.reset();
+        tfs_.enu0_poi_.reset();
+    });
 
     // TF
     tf_br_ = std::make_unique<tf2_ros::TransformBroadcaster>(nh_);
@@ -141,9 +152,11 @@ bool FixpositionDriverNode::StartNode() {
         driver_.AddFpaObserver(fpa::FpaOdomenuPayload::MSG_NAME, [this](const fpa::FpaPayload& payload) {
             auto odomenu_payload = dynamic_cast<const fpa::FpaOdomenuPayload&>(payload);
             PublishFpaOdomenu(odomenu_payload, fpa_odomenu_pub_);
-            PublishFpaOdomenuVector3Stamped(odomenu_payload, eul_pub_);
             OdometryData odometry_data;
             odometry_data.SetFromFpaOdomPayload(odomenu_payload);
+            if (odometry_data.pose.valid) {
+                PublishFpaOdomenuVector3Stamped(odomenu_payload, eul_pub_);
+            }
 
             // Update frames for Nav2
             if (params_.nav2_mode_) {
@@ -176,7 +189,9 @@ bool FixpositionDriverNode::StartNode() {
             PublishFpaEoe(eoe_payload, fpa_eoe_pub_);
             if (eoe_payload.epoch == fpa::FpaEpoch::FUSION) {
                 // Fusion epoch
-                PublishFusionEpochData(fusion_epoch_data_.CompleteAndReset(eoe_payload), fusion_epoch_pub_);
+                if (fusion_epoch_pub_) {
+                    PublishFusionEpochData(fusion_epoch_data_.CompleteAndReset(eoe_payload), fusion_epoch_pub_);
+                }
                 // Generate Nav2 TF tree
                 if (params_.nav2_mode_) {
                     PublishNav2Tf();
@@ -475,11 +490,12 @@ bool FixpositionDriverNode::StartNode() {
 void FixpositionDriverNode::StopNode() {
     RCLCPP_INFO(logger_, "Stopping...");
 
+    driver_.StopDriver();
+    driver_.SetConnectionObserver({});
     driver_.RemoveFpaObservers();
     driver_.RemoveNmeaObservers();
     driver_.RemoveNovbObservers();
-
-    driver_.StopDriver();
+    driver_.RemoveRawObservers();
 
     // Stop advertising output topics
     // - FP_A messages
@@ -730,90 +746,3 @@ void FixpositionDriverNode::PublishNav2Tf() {
 
 /* ****************************************************************************************************************** */
 }  // namespace fixposition
-
-using namespace fixposition;
-
-int main(int argc, char** argv) {
-#ifndef NDEBUG
-    fpsdk::common::app::StacktraceHelper stacktrace;
-    WARNING("***** Running debug build *****");
-#endif
-
-    bool ok = true;
-
-    // Initialise ROS, create node handle
-    rclcpp::init(argc, argv);
-    auto nh = std::make_shared<rclcpp::Node>("fixposition_driver");
-    auto logger = nh->get_logger();
-
-    // Redirect Fixposition SDK logging to ROS console
-    fpsdk::common::ros2::RedirectLoggingToRosConsole(logger.get_name());
-
-    // Say hello
-    HelloWorld();
-
-    // Load parameters
-    RCLCPP_INFO(logger, "Loading parameters...");
-    DriverParams driver_params;
-    if (!LoadParamsFromRos2(nh, driver_params)) {
-        RCLCPP_ERROR(logger, "Failed loading sensor params");
-        ok = false;
-    }
-
-    // Handle CTRL-C / SIGINT ourselves
-    fpsdk::common::app::SigIntHelper sigint;
-
-    // Start node
-    std::unique_ptr<FixpositionDriverNode> node;
-    if (ok) {
-        try {
-            node = std::make_unique<FixpositionDriverNode>(nh, driver_params);
-        } catch (const std::exception& ex) {
-            RCLCPP_ERROR(logger, "Failed creating node: %s", ex.what());
-            ok = false;
-        }
-    }
-    if (ok) {
-        RCLCPP_INFO(logger, "Starting node...");
-        if (node->StartNode()) {
-            RCLCPP_INFO(logger, "main() spinning...");
-
-            // Do the same as rclpp::spin(), but also handle CTRL-C / SIGINT nicely
-            // Callbacks execute in main thread
-            while (rclcpp::ok() && !sigint.ShouldAbort()) {
-                rclcpp::spin_until_future_complete(nh, std::promise<bool>().get_future().share(),
-                                                   std::chrono::milliseconds(337));
-            }
-
-            // TODO: we'd rather do this, but it (executing in those threads) doesn't seem to work
-            // Use multiple spinner threads. Callback execute in one of them.
-            // rclcpp::executors::MultiThreadedExecutor executor{ rclcpp::ExecutorOptions(), 4 };
-            // executor.add_node(node);
-            // while (rclcpp::ok() && !sigint.ShouldAbort()) {
-            //     executor.spin_once(std::chrono::milliseconds(345));
-            // }
-
-            RCLCPP_INFO(logger, "main() stopping");
-        } else {
-            RCLCPP_ERROR(logger, "Failed starting node");
-            ok = false;
-        }
-        node->StopNode();
-        node.reset();
-        nh.reset();
-    }
-
-    // Are we happy?
-    if (ok) {
-        RCLCPP_INFO(logger, "Done");
-    } else {
-        RCLCPP_FATAL(logger, "Ouch!");
-    }
-
-    // Shutdown ROS
-    rclcpp::shutdown();
-
-    exit(ok ? EXIT_SUCCESS : EXIT_FAILURE);
-}
-
-/* ****************************************************************************************************************** */

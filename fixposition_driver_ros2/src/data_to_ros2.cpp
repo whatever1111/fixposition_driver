@@ -12,6 +12,7 @@
  */
 
 /* LIBC/STL */
+#include <atomic>
 
 /* EXTERNAL */
 #include <fixposition_driver_msgs/data_to_ros.hpp>
@@ -135,9 +136,23 @@ void PublishFpaOdomsh(const fpa::FpaOdomshPayload& payload, rclcpp::Publisher<fp
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+template <typename Payload>
+static bool HasImuVectors(const Payload& payload) {
+    if (payload.acc.valid && payload.rot.valid) {
+        return true;
+    }
+    static std::atomic<uint64_t> dropped{0};
+    const auto count = ++dropped;
+    if ((count & (count - 1)) == 0) {
+        RCLCPP_WARN(rclcpp::get_logger("fixposition_driver"), "%s dropped %llu incomplete IMU samples",
+                    Payload::MSG_NAME, static_cast<unsigned long long>(count));
+    }
+    return false;
+}
+
 void PublishFpaOdometryDataImu(const fpa::FpaOdometryPayload& payload, bool nav2_mode_,
                                rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr& pub) {
-    if (pub->get_subscription_count() > 0) {
+    if (HasImuVectors(payload) && pub->get_subscription_count() > 0) {
         sensor_msgs::msg::Imu msg;
         msg.header.stamp = ros2::ConvTime(FpaGpsTimeToTime(payload.gps_time));
         if (nav2_mode_) {
@@ -393,20 +408,12 @@ template <typename SomeFpaImuPayload>
 static void FpaImuPayloadToRos(const SomeFpaImuPayload& payload, sensor_msgs::msg::Imu& msg) {
     msg.header.stamp = ros2::ConvTime(FpaGpsTimeToTime(payload.gps_time));
     msg.header.frame_id = IMU_FRAME_ID;
-    if (payload.acc.valid) {
-        msg.linear_acceleration.x = payload.acc.values[0];
-        msg.linear_acceleration.y = payload.acc.values[1];
-        msg.linear_acceleration.z = payload.acc.values[2];
-    }
-    if (payload.rot.valid) {
-        msg.angular_velocity.x = payload.rot.values[0];
-        msg.angular_velocity.y = payload.rot.values[1];
-        msg.angular_velocity.z = payload.rot.values[2];
-    }
+    FpaFloat3ToVector3(payload.acc, msg.linear_acceleration);
+    FpaFloat3ToVector3(payload.rot, msg.angular_velocity);
 }
 
 void PublishFpaRawimu(const fpa::FpaRawimuPayload& payload, rclcpp::Publisher<fpmsgs::FpaImu>::SharedPtr& pub) {
-    if (pub->get_subscription_count() > 0) {
+    if (HasImuVectors(payload) && pub->get_subscription_count() > 0) {
         fpmsgs::FpaImu msg;
         FpaImuPayloadToRos(payload, msg.data);
         msg.bias_comp = payload.bias_comp;
@@ -416,7 +423,7 @@ void PublishFpaRawimu(const fpa::FpaRawimuPayload& payload, rclcpp::Publisher<fp
 }
 
 void PublishFpaCorrimu(const fpa::FpaCorrimuPayload& payload, rclcpp::Publisher<fpmsgs::FpaImu>::SharedPtr& pub) {
-    if (pub->get_subscription_count() > 0) {
+    if (HasImuVectors(payload) && pub->get_subscription_count() > 0) {
         fpmsgs::FpaImu msg;
         FpaImuPayloadToRos(payload, msg.data);
         msg.bias_comp = payload.bias_comp;
@@ -856,7 +863,7 @@ void PublishNmeaEpochData(const NmeaEpochData& data, rclcpp::Publisher<fpmsgs::N
 // ---------------------------------------------------------------------------------------------------------------------
 
 void PublishOdometryData(const OdometryData& data, rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr& pub) {
-    if (pub->get_subscription_count() > 0) {
+    if (data.valid && pub->get_subscription_count() > 0) {
         nav_msgs::msg::Odometry msg;
         msg.header.stamp = ros2::ConvTime(data.stamp);
         msg.header.frame_id = data.frame_id;
