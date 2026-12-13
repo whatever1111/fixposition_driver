@@ -97,6 +97,7 @@ install(DIRECTORY
 # TESTS ================================================================================================================
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
+  find_package(tf2_msgs REQUIRED)
   # The test creates ROS nodes, so it has its own main() for rclcpp::init()
   ament_add_gtest(${PROJECT_NAME}_qos_test test/qos_test.cpp src/qos.cpp SKIP_LINKING_MAIN_LIBRARIES TIMEOUT 60)
   if(TARGET ${PROJECT_NAME}_qos_test)
@@ -105,6 +106,7 @@ if(BUILD_TESTING)
   ament_add_gtest(${PROJECT_NAME}_node_test test/node_test.cpp TIMEOUT 90)
   if(TARGET ${PROJECT_NAME}_node_test)
     target_link_libraries(${PROJECT_NAME}_node_test ${PROJECT_NAME}_node)
+    ament_target_dependencies(${PROJECT_NAME}_node_test tf2_msgs)
   endif()
 endif()
 

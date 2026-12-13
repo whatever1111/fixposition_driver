@@ -77,8 +77,11 @@ class FixpositionDriver : private boost::noncopyable {
 
     /**
      * @brief Stop the worker thread and disconnect from sensor
+     * From a dispatch callback this only requests a stop. The owner must still join by calling StopDriver().
      */
     void StopDriver();
+
+    bool IsDispatchThread() const;
 
     //! Called by the worker before the first read of each connection. Set before StartDriver().
     void SetConnectionObserver(std::function<void()> observer);

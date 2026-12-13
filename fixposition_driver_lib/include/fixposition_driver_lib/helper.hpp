@@ -52,6 +52,7 @@ static constexpr const char* GNSS2_FRAME_ID = "GNSS2";
 static constexpr const char* ENU_FRAME_ID = "FP_ENU";
 
 fpsdk::common::time::Time FpaGpsTimeToTime(const fpsdk::common::parser::fpa::FpaGpsTime gps_time);
+bool IsUnitQuaternion(const Eigen::Quaterniond& q);
 
 struct TfData {
     bool valid = false;

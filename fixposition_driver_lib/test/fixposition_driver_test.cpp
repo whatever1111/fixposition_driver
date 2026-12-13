@@ -22,6 +22,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 /* EXTERNAL */
 #include <arpa/inet.h>
@@ -252,6 +253,34 @@ TEST_F(SerialReadTest, ReadsTheFrameInRequestsOfTheCallersSize) {
         received.append(buf.begin(), buf.begin() + size);
     }
     EXPECT_EQ(received, CORRIMU_FRAME);
+}
+
+TEST_F(SerialReadTest, DistinguishesIdleFromHangup) {
+    uint8_t byte{};
+    EXPECT_EQ(driver_->Read(&byte, 1, 0), 0u);
+    ASSERT_TRUE(driver_->IsConnected());
+    ASSERT_EQ(close(pty_fd_), 0);
+    pty_fd_ = -1;
+    EXPECT_EQ(driver_->Read(&byte, 1, READ_TIMEOUT_MS), 0u);
+    EXPECT_FALSE(driver_->IsConnected());
+}
+
+TEST_F(SerialReadTest, BackpressureCannotBlockStop) {
+    // Leave the master unread and exceed the kernel tty buffer. CTest's timeout guards a blocking write.
+    const std::vector<uint8_t> data(1024 * 1024, 'X');
+    const auto start = std::chrono::steady_clock::now();
+    driver_->SendCorrectionData(data.data(), data.size());
+    driver_->StopDriver();
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(1));
+    EXPECT_FALSE(driver_->IsConnected());
+}
+
+TEST(SerialConnectTest, RejectsNonTerminal) {
+    DriverParams params;
+    params.stream_ = "serial:///dev/null:115200";
+    TestDriver driver(params);
+    EXPECT_FALSE(driver.Connect());
+    EXPECT_FALSE(driver.IsConnected());
 }
 
 /* ****************************************************************************************************************** */

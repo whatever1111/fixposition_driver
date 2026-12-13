@@ -207,6 +207,23 @@ TEST_F(TcpReconnectTest, QueuedWriteCannotCrossFinOrReusedDescriptor) {
     EXPECT_EQ(errno, EAGAIN);
 }
 
+TEST_F(TcpReconnectTest, SimultaneousFailedSendsAreSafe) {
+    driver_->StopDriver();
+    std::promise<void> start;
+    const auto ready = start.get_future().share();
+    auto send = [this, ready] {
+        ready.wait();
+        const uint8_t byte = 'B';
+        for (int i = 0; i < 32; ++i) {
+            driver_->SendCorrectionData(&byte, 1);
+        }
+    };
+    auto sender = std::async(std::launch::async, send);
+    start.set_value();
+    send();
+    sender.get();
+}
+
 const std::string PREFIX = "$FP,CORRIMU,2,2438,501103.343301,";
 const std::string SUFFIX = "0.948521,-0.042478,9.816407,0.000228,0.000063,0.000091,1,1,*55\r\n";
 

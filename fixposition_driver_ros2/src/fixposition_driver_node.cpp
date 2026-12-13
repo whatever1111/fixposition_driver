@@ -80,6 +80,8 @@ bool FixpositionDriverNode::StartNode() {
         nmea_epoch_data_ = NmeaEpochData(params_.nmea_epoch_);
         jump_detector_ = JumpDetector();
         ecef_enu0_tf_.reset();
+        // StaticTransformBroadcaster republishes all previous children with each new transform.
+        static_br_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(nh_);
         std::lock_guard<std::mutex> lock(tfs_.mutex_);
         tfs_.ecef_enu0_.reset();
         tfs_.poi_poish_.reset();
@@ -89,7 +91,6 @@ bool FixpositionDriverNode::StartNode() {
 
     // TF
     tf_br_ = std::make_unique<tf2_ros::TransformBroadcaster>(nh_);
-    static_br_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(nh_);
 
     // Add observers and advertise output topics, depending on configuration
     const std::string output_ns = (params_.output_ns_.empty() ? nh_->get_namespace() : params_.output_ns_);
@@ -102,11 +103,15 @@ bool FixpositionDriverNode::StartNode() {
         _PUB(poiimu_pub_, sensor_msgs::msg::Imu, output_ns + "/poiimu", qos_settings_);
         driver_.AddFpaObserver(fpa::FpaOdometryPayload::MSG_NAME, [this](const fpa::FpaPayload& payload) {
             auto odometry_payload = dynamic_cast<const fpa::FpaOdometryPayload&>(payload);
-            PublishFpaOdometry(odometry_payload, fpa_odometry_pub_);
             PublishFpaOdometryDataImu(odometry_payload, params_.nav2_mode_, poiimu_pub_);
             PublishFpaOdometryDataNavSatFix(odometry_payload, params_.nav2_mode_, odometry_llh_pub_);
             OdometryData odometry_data;
             odometry_data.SetFromFpaOdomPayload(odometry_payload);
+            // Preserve FP_A status reports with absent optional fields, but never forward a corrupt rotation.
+            if (odometry_payload.orientation.valid && !IsUnitQuaternion(odometry_data.pose.orientation)) {
+                return;
+            }
+            PublishFpaOdometry(odometry_payload, fpa_odometry_pub_);
             PublishOdometryData(odometry_data, odometry_ecef_pub_);
             ProcessOdometryData(odometry_data);
             fusion_epoch_data_.CollectFpaOdometry(odometry_payload);
@@ -120,9 +125,12 @@ bool FixpositionDriverNode::StartNode() {
         _PUB(odometry_enu_smooth_pub_, nav_msgs::msg::Odometry, output_ns + "/odometry_enu_smooth", qos_settings_);
         driver_.AddFpaObserver(fpa::FpaOdomshPayload::MSG_NAME, [this](const fpa::FpaPayload& payload) {
             auto odomsh_payload = dynamic_cast<const fpa::FpaOdomshPayload&>(payload);
-            PublishFpaOdomsh(odomsh_payload, fpa_odomsh_pub_);
             OdometryData odometry_data;
             odometry_data.SetFromFpaOdomPayload(odomsh_payload);
+            if (odomsh_payload.orientation.valid && !IsUnitQuaternion(odometry_data.pose.orientation)) {
+                return;
+            }
+            PublishFpaOdomsh(odomsh_payload, fpa_odomsh_pub_);
 
             // Update frames for Nav2
             if (params_.nav2_mode_) {
@@ -151,9 +159,12 @@ bool FixpositionDriverNode::StartNode() {
         _PUB(eul_pub_, geometry_msgs::msg::Vector3Stamped, output_ns + "/ypr", qos_settings_);
         driver_.AddFpaObserver(fpa::FpaOdomenuPayload::MSG_NAME, [this](const fpa::FpaPayload& payload) {
             auto odomenu_payload = dynamic_cast<const fpa::FpaOdomenuPayload&>(payload);
-            PublishFpaOdomenu(odomenu_payload, fpa_odomenu_pub_);
             OdometryData odometry_data;
             odometry_data.SetFromFpaOdomPayload(odomenu_payload);
+            if (odomenu_payload.orientation.valid && !IsUnitQuaternion(odometry_data.pose.orientation)) {
+                return;
+            }
+            PublishFpaOdomenu(odomenu_payload, fpa_odomenu_pub_);
             if (odometry_data.pose.valid) {
                 PublishFpaOdomenuVector3Stamped(odomenu_payload, eul_pub_);
             }
@@ -491,6 +502,10 @@ void FixpositionDriverNode::StopNode() {
     RCLCPP_INFO(logger_, "Stopping...");
 
     driver_.StopDriver();
+    if (driver_.IsDispatchThread()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(teardown_mutex_);
     driver_.SetConnectionObserver({});
     driver_.RemoveFpaObservers();
     driver_.RemoveNmeaObservers();
@@ -562,7 +577,7 @@ void FixpositionDriverNode::StopNode() {
 
 void FixpositionDriverNode::ProcessTfData(const TfData& tf_data) {
     // Check if TF is valid
-    if (tf_data.rotation.w() == 0 && tf_data.rotation.vec().isZero()) {
+    if (!tf_data.valid) {
         RCLCPP_WARN_THROTTLE(logger_, *nh_->get_clock(), 1e4,
                              "Invalid TF was found! Is the fusion engine initialized? Source: %s, target: %s",
                              tf_data.frame_id.c_str(), tf_data.child_frame_id.c_str());

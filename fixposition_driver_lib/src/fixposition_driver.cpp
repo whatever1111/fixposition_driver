@@ -12,6 +12,7 @@
  */
 
 /* LIBC/STL */
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -38,6 +39,13 @@ namespace fixposition {
 using namespace fpsdk::common;
 using namespace fpsdk::common::parser;
 using namespace fpsdk::common::thread;
+
+namespace {
+// The SDK starts a dedicated thread per Worker invocation and destroys it on return, including on exception.
+thread_local const FixpositionDriver* dispatch_driver = nullptr;
+// SDK WARNING_THR uses non-atomic, per-call-site counters shared even across driver instances.
+std::mutex send_warning_mutex;
+}  // namespace
 
 FixpositionDriver::FixpositionDriver(const DriverParams& params)
     : /* clang-format off */
@@ -174,7 +182,8 @@ bool FixpositionDriver::ConnectSerial(const std::string& dev, const int baud) {
             return false;
     }
 
-    int fd = open(dev.c_str(), O_RDWR | O_NOCTTY);
+    // A stalled tty must not block a writer holding connection_mutex_ or prevent StopDriver().
+    int fd = open(dev.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 
     if (fd == -1) {
         WARNING("Failed connecting to %s: %s", params_.stream_.c_str(), string::StrError(errno).c_str());
@@ -182,12 +191,13 @@ bool FixpositionDriver::ConnectSerial(const std::string& dev, const int baud) {
     }
 
     // Get current serial port options:
-    struct termios options;
-    tcgetattr(fd, &options);
+    struct termios options{};
+    if (tcgetattr(fd, &options) < 0) {
+        WARNING("Cannot read serial settings: %s", string::StrError(errno).c_str());
+        close(fd);
+        return false;
+    }
     options_save_ = options;
-
-    char speed_buf[10];
-    snprintf(speed_buf, sizeof(speed_buf), "0%06o", (int)cfgetispeed(&options));
 
     options.c_iflag &= ~(IXOFF | IXON | ICRNL);
     options.c_oflag &= ~(OPOST | ONLCR);
@@ -196,8 +206,11 @@ bool FixpositionDriver::ConnectSerial(const std::string& dev, const int baud) {
     options.c_cc[VMIN] = 0;
     options.c_cc[VTIME] = 50;
 
-    cfsetospeed(&options, speed); /* baud rate */
-    tcsetattr(fd, TCSANOW, &options);
+    if (cfsetospeed(&options, speed) < 0 || tcsetattr(fd, TCSANOW, &options) < 0) {
+        WARNING("Cannot apply serial settings: %s", string::StrError(errno).c_str());
+        close(fd);
+        return false;
+    }
 
     return PublishConnection(fd, true);
 }
@@ -210,7 +223,10 @@ std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const 
 
     const int res = poll(poll_fds_.data(), poll_fds_.size(), timeout);
     // Something's wrong
-    if ((res < 0) && (errno != EINTR)) {
+    if (res < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
         WARNING("poll() fail: %s", string::StrError(errno).c_str());
     }
     // We should be able to read some data
@@ -223,9 +239,9 @@ std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const 
         } else {
             rv = recv(sensor_fd_, buf, size, MSG_DONTWAIT);
         }
-        // The TCP peer closed the connection
-        if ((rv == 0) && !serial_) {
-            WARNING("Sensor closed the TCP connection");
+        // A tty may report POLLIN together with POLLHUP. A plain zero-length tty read is not a hangup.
+        if (rv == 0 && (!serial_ || (poll_fds_[0].revents & (POLLHUP | POLLERR)))) {
+            WARNING("Sensor closed the connection");
         }
         // We have some data (a serial read may also return zero)
         else if (rv >= 0) {
@@ -233,7 +249,7 @@ std::size_t FixpositionDriver::Read(uint8_t* buf, const std::size_t size, const 
         }
         // Perhaps a problem
         else {
-            if (errno == EAGAIN) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
                 return 0;
             } else {
                 WARNING("read/recv fail: %s", string::StrError(errno).c_str());
@@ -259,17 +275,19 @@ bool FixpositionDriver::Write(const uint8_t* buf, const std::size_t size, const 
         return false;
     }
 
-    int res = 0;
-    if (serial_) {
-        res = write(this->sensor_fd_, buf, size);
-    } else {
-        res = send(this->sensor_fd_, buf, size, MSG_DONTWAIT | MSG_NOSIGNAL);
+    // Keep the entire write on this generation. Never queue a remainder for a later connection.
+    std::size_t sent = 0;
+    while (sent < size) {
+        const auto res = serial_ ? write(sensor_fd_, buf + sent, size - sent)
+                                 : send(sensor_fd_, buf + sent, size - sent, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (res > 0) {
+            sent += static_cast<std::size_t>(res);
+        } else if (res == 0 || errno != EINTR) {
+            // Includes EAGAIN. Do not wait for the peer while holding the connection lock.
+            return false;
+        }
     }
-    if (res < 0) {
-        WARNING("send/write fail: %s", string::StrError(errno).c_str());
-        return 0;
-    }
-    return (res > 0) && (res == (int)size);
+    return sent != 0;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -281,13 +299,22 @@ bool FixpositionDriver::StartDriver() {
     }
     stopping_ = false;
     worker_started_ = Connect() && !stopping_ && worker_.Start();
+    if (!worker_started_) {
+        Disconnect();
+    }
     return worker_started_;
 }
+
+bool FixpositionDriver::IsDispatchThread() const { return dispatch_driver == this; }
 
 void FixpositionDriver::StopDriver() {
     {
         std::lock_guard<std::mutex> lock(connection_mutex_);
         stopping_ = true;
+    }
+    // Never self-join or wait on an owner already joining this thread.
+    if (IsDispatchThread()) {
+        return;
     }
     std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
     if (worker_started_) {
@@ -302,6 +329,7 @@ void FixpositionDriver::SetConnectionObserver(std::function<void()> observer) {
 }
 
 bool FixpositionDriver::Worker() {
+    dispatch_driver = this;
     INFO("Driver running...");
 
     bool new_connection = true;
@@ -329,7 +357,7 @@ bool FixpositionDriver::Worker() {
 
             // Process received message(s)
             parser::ParserMsg msg;
-            while (parser_.Process(msg)) {
+            while (!stopping_ && parser_.Process(msg)) {
                 msg.seq_ = ++raw_sequence_;
                 IF_TRACE(msg.MakeInfo());
                 TRACE("received %s %" PRIuMAX " -- %s", msg.name_.c_str(), msg.data_.size(), msg.info_.c_str());
@@ -353,7 +381,8 @@ bool FixpositionDriver::Worker() {
         else {
             INFO("Reconnecting in %.1f seconds...", params_.reconnect_delay_);
             if (worker_.Sleep(params_.reconnect_delay_ * 1000) == WaitRes::WOKEN || stopping_) {
-                break;
+                // Stop() can leave a wakeup pending across a restart. Recheck this run's stop flags.
+                continue;
             }
             new_connection = Connect();
         }
@@ -524,6 +553,7 @@ void FixpositionDriver::SendCorrectionData(const uint8_t* msg, const std::size_t
     // TODO: Check that RTCM message is valid. Maybe run the data through a Parser?
     TRACE("Send correction data (%" PRIuMAX " bytes)", size);
     if (!Write(msg, size, generation)) {
+        std::lock_guard<std::mutex> lock(send_warning_mutex);
         WARNING_THR(1000, "Failed sending correction data");
     }
 }
@@ -581,15 +611,18 @@ void FixpositionDriver::SendWheelspeedData(const std::vector<WheelSpeedData>& da
         meas_ok = false;
     }
     if (!meas_ok) {
+        std::lock_guard<std::mutex> lock(send_warning_mutex);
         WARNING_THR(1000, "Invalid WheelSpeedData (#data=%" PRIuMAX ", #meas=%" PRIuMAX ")", data.size(), n_meas);
     }
 
     std::vector<uint8_t> message;
     if (parser::fpb::FpbMakeMessage(message, parser::fpb::FP_B_MEASUREMENTS_MSGID, 0, payload, payload_size)) {
         if (!Write(message.data(), message.size(), generation)) {
+            std::lock_guard<std::mutex> lock(send_warning_mutex);
             WARNING_THR(1000, "Failed sending FP_B-MEASUREMENTS message");
         }
     } else {
+        std::lock_guard<std::mutex> lock(send_warning_mutex);
         WARNING_THR(1000, "Failed making FP_B-MEASUREMENTS message");
     }
 }

@@ -59,11 +59,13 @@ class FixpositionDriverNode {
 
     /**
      * @brief Stop the node
+     * A call from a dispatch callback only requests shutdown. The owner completes it outside the callback.
      */
     void StopNode();
 
    private:
     friend class DriverNodeTest;
+    std::mutex teardown_mutex_;         //!< Serializes repeated owner stops, acquired only after joining the worker
     std::shared_ptr<rclcpp::Node> nh_;  //!< Node handle
     DriverParams params_;               //!< Sensor/driver parameters
     rclcpp::Logger logger_;             //!< Logger

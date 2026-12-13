@@ -45,7 +45,7 @@ time::Time FpaGpsTimeToTime(const fpa::FpaGpsTime gps_time) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
-static bool IsUnitQuaternion(const Eigen::Quaterniond& q) {
+bool IsUnitQuaternion(const Eigen::Quaterniond& q) {
     // FP_A transmits four components rounded to six decimal places.
     constexpr double kNormTolerance = 2e-6;
     return q.coeffs().allFinite() && std::abs(q.norm() - 1.0) <= kNormTolerance;
@@ -192,7 +192,7 @@ bool OdometryData::ConvertToEnu(const TfData& tf_ecef_enu0) {
 bool TfData::SetFromFpaTfPayload(const fpa::FpaTfPayload& payload) {
     bool ok = true;
     if (payload.gps_time.week.valid && payload.gps_time.tow.valid) {
-        stamp.SetWnoTow({payload.gps_time.week.value, payload.gps_time.tow.value, time::WnoTow::Sys::GPS});
+        ok = stamp.SetWnoTow({payload.gps_time.week.value, payload.gps_time.tow.value, time::WnoTow::Sys::GPS});
     } else {
         ok = false;
     }
@@ -202,7 +202,7 @@ bool TfData::SetFromFpaTfPayload(const fpa::FpaTfPayload& payload) {
     } else {
         ok = false;
     }
-    if (payload.frame_a[0] != '\0') {
+    if (payload.frame_b[0] != '\0') {
         child_frame_id = "FP_" + std::string(payload.frame_b);
     } else {
         ok = false;

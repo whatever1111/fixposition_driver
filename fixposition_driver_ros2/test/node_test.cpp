@@ -16,6 +16,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <tf2_msgs/msg/tf_message.hpp>
 #include <vector>
 
 #include "fixposition_driver_ros2/fixposition_driver_node.hpp"
@@ -79,9 +80,9 @@ class DriverNodeTest : public ::testing::Test {
 
     template <typename Message>
     void Observe(const std::string& topic, std::vector<Message>& output) {
-        subs_.push_back(nh_->create_subscription<Message>(params_.output_ns_ + "/" + topic,
-                                                          rclcpp::QoS(rclcpp::KeepLast(10)),
-                                                          [&output](const Message& msg) { output.push_back(msg); }));
+        subs_.push_back(nh_->create_subscription<Message>(
+            params_.output_ns_ + "/" + topic, rclcpp::QoS(rclcpp::KeepLast(10)),
+            [&output](typename Message::ConstSharedPtr msg) { output.push_back(*msg); }));
     }
 
     template <typename Predicate>
@@ -212,8 +213,35 @@ TEST_F(DriverNodeTest, StopJoinsBeforeDestroyingObserver) {
     ASSERT_TRUE(Until([&] { return subs_.back()->get_publisher_count() > 0; }));
     ASSERT_NO_FATAL_FAILURE(Send(EOE));
     ASSERT_TRUE(Until([&] { return !seen.empty(); }));
+    // The prior stop woke the SDK while the callback was blocked, outside the reconnect sleep.
+    ASSERT_NO_FATAL_FAILURE(Fin());
+    ASSERT_NO_FATAL_FAILURE(Accept());
+    ASSERT_NO_FATAL_FAILURE(Send(EOE));
+    ASSERT_TRUE(Until([&] { return seen.size() == 2; }));
+    node_->StopNode();
     node_->StopNode();
     EXPECT_EQ(calls.load(), 1);
+}
+
+TEST_F(DriverNodeTest, CallbackCanRequestStopWhileOwnerJoins) {
+    std::promise<void> entered, resume;
+    auto token = std::make_shared<int>(42);
+    const std::weak_ptr<int> lifetime = token;
+    ASSERT_NO_FATAL_FAILURE(Start([&, token](const auto&) {
+        entered.set_value();
+        EXPECT_EQ(resume.get_future().wait_for(5s), std::future_status::ready);
+        node_->StopNode();
+        EXPECT_FALSE(lifetime.expired());
+        EXPECT_EQ(*token, 42);
+    }));
+    token.reset();
+    ASSERT_NO_FATAL_FAILURE(Send(EOE));
+    ASSERT_EQ(entered.get_future().wait_for(5s), std::future_status::ready);
+    auto owner = std::async(std::launch::async, [this] { node_->StopNode(); });
+    EXPECT_EQ(owner.wait_for(100ms), std::future_status::timeout);
+    resume.set_value();
+    owner.get();
+    EXPECT_TRUE(lifetime.expired());
 }
 
 TEST_F(DriverNodeTest, StopCancelsPendingReconnect) {
@@ -259,6 +287,10 @@ TEST_F(DriverNodeTest, ReconnectClearsEpochsAndOriginAndRestoresSmoothEnu) {
     std::vector<fpmsgs::FusionEpoch> fusion;
     std::vector<fpmsgs::NmeaEpoch> nmea;
     std::vector<nav_msgs::msg::Odometry> ecef, enu;
+    std::vector<tf2_msgs::msg::TFMessage> statics;
+    subs_.push_back(nh_->create_subscription<tf2_msgs::msg::TFMessage>(
+        "/tf_static", rclcpp::QoS(1).transient_local(),
+        [&statics](tf2_msgs::msg::TFMessage::ConstSharedPtr msg) { statics.push_back(*msg); }));
     Observe("fusion", fusion);
     Observe("nmea", nmea);
     Observe("odometry_smooth", ecef);
@@ -270,10 +302,14 @@ TEST_F(DriverNodeTest, ReconnectClearsEpochsAndOriginAndRestoresSmoothEnu) {
         "FP,IMUBIAS,1,2342,321247.000000,2,1,1,3,0.008914,0.019806,0.150631,0.027202,"
         "0.010599,0.011393,0.00001,0.00001,0.00001,0.00001,0.00001,0.00001");
     ASSERT_NO_FATAL_FAILURE(Send(STATUS + bias + HDT + origin + smooth));
-    ASSERT_TRUE(Until([&] { return !enu.empty() && !ecef.empty(); }));
+    ASSERT_TRUE(Until([&] { return !enu.empty() && !ecef.empty() && !statics.empty(); }));
     ASSERT_NO_FATAL_FAILURE(Fin());
     ASSERT_NO_FATAL_FAILURE(Accept());
-    ASSERT_NO_FATAL_FAILURE(Send(EOE + smooth + STATUS + HDT + bias + EOE + EOE));
+    const auto camera = Sentence("FP,TF,2,2342,321247.350000,VRTK,CAM,0,0,0,1,0,0,0");
+    ASSERT_NO_FATAL_FAILURE(Send(camera + EOE + smooth + STATUS + HDT + bias + EOE + EOE));
+    ASSERT_TRUE(Until([&] { return statics.size() >= 2; }));
+    ASSERT_EQ(statics.back().transforms.size(), 1u);
+    EXPECT_EQ(statics.back().transforms.front().child_frame_id, "FP_CAM");
     ASSERT_TRUE(Until([&] { return fusion.size() >= 3 && nmea.size() >= 3 && ecef.size() >= 2; }));
     ASSERT_EQ(fusion.size(), 3u);
     EXPECT_FALSE(fusion[0].fpa_odomstatus_avail);
@@ -296,6 +332,10 @@ TEST_F(DriverNodeTest, ReconnectClearsEpochsAndOriginAndRestoresSmoothEnu) {
     EXPECT_DOUBLE_EQ(local.pose.covariance[0], 4);
     EXPECT_DOUBLE_EQ(local.pose.covariance[7], 9);
     EXPECT_DOUBLE_EQ(local.pose.covariance[14], 1);
+    EXPECT_DOUBLE_EQ(local.pose.covariance[21], 3);
+    EXPECT_DOUBLE_EQ(local.pose.covariance[28], 4);
+    EXPECT_DOUBLE_EQ(local.pose.covariance[35], 2);
+    EXPECT_EQ(local.twist.covariance, ecef.back().twist.covariance);
     const auto& original = ecef.back();
     EXPECT_EQ(original.header.frame_id, "FP_ECEF");
     EXPECT_DOUBLE_EQ(original.pose.pose.position.x, 6378138);
@@ -332,13 +372,29 @@ TEST_F(DriverNodeTest, DropsMissingImuVectorsButKeepsMeasuredZerosAndAxes) {
 }
 
 TEST_F(DriverNodeTest, InvalidRotationNeverPublishesStandardPose) {
-    params_.messages_ = {"FP_A-ODOMENU"};
+    params_.messages_ = {"FP_A-ODOMENU", "FP_A-ODOMSH", "FP_A-ODOMETRY", "FP_A-EOE"};
     std::vector<nav_msgs::msg::Odometry> poses;
+    std::vector<fpmsgs::FpaOdomenu> native;
+    std::vector<fpmsgs::FusionEpoch> epochs;
     Observe("odometry_enu", poses);
+    Observe("fpa/odomenu", native);
+    Observe("fusion", epochs);
     ASSERT_NO_FATAL_FAILURE(Start());
-    ASSERT_NO_FATAL_FAILURE(Send(Odom("ODOMENU", "3,4,5", "1,0,0,0") + Odom("ODOMENU", "3,4,5", "0,0,0,0") +
-                                 Odom("ODOMENU", "3,4,5", "0,0,0,1")));
-    ASSERT_TRUE(Until([&] { return !poses.empty() && poses.back().pose.pose.orientation.z == 1; }));
+    const auto bad = Sentence(
+        "FP,ODOMETRY,2,2342,321247.350000,3,4,5,2,0,0,0,"
+        "1,2,3,4,5,6,0,0,9,4,1,8,8,1,1,4,9,0,0,0,2,3,4,0,0,0,4,5,6,0,0,0,v1");
+    ASSERT_NO_FATAL_FAILURE(Send(Odom("ODOMENU", "3,4,5", "0,0,0,0") + Odom("ODOMSH", "3,4,5", "1.000003,0,0,0") + bad +
+                                 EOE + Odom("ODOMENU", "3,4,5", "1,0,0,0") + Odom("ODOMENU", "3,4,5", "0,0,0,1") +
+                                 EOE));
+    ASSERT_TRUE(Until([&] {
+        return !poses.empty() && poses.back().pose.pose.orientation.z == 1 && !native.empty() &&
+               native.back().pose.pose.orientation.z == 1 && epochs.size() == 2;
+    }));
+    EXPECT_FALSE(epochs.front().fpa_odomenu_avail);
+    EXPECT_FALSE(epochs.front().fpa_odomsh_avail);
+    EXPECT_FALSE(epochs.front().fpa_odometry_avail);
+    EXPECT_TRUE(epochs.back().fpa_odomenu_avail);
+    ASSERT_EQ(native.size(), 2u);
     ASSERT_EQ(poses.size(), 2u);
     for (const auto& pose : poses) {
         EXPECT_EQ(pose.pose.pose.position.x, 3);
@@ -348,5 +404,17 @@ TEST_F(DriverNodeTest, InvalidRotationNeverPublishesStandardPose) {
         EXPECT_EQ(pose.pose.covariance[7], 4);
         EXPECT_EQ(pose.twist.covariance[14], 6);
     }
+}
+
+TEST_F(DriverNodeTest, RejectsNonUnitTfBeforeBroadcastAndEulerConversion) {
+    params_.messages_ = {"FP_A-TF"};
+    std::vector<geometry_msgs::msg::Vector3Stamped> angles;
+    Observe("imu_ypr", angles);
+    ASSERT_NO_FATAL_FAILURE(Start());
+    const std::string tf = "FP,TF,2,2342,321247.350000,POI,IMUH,0,0,0,";
+    ASSERT_NO_FATAL_FAILURE(
+        Send(Sentence(tf + "2,0,0,0") + Sentence(tf + "0,0,0,0") + Sentence(tf + "0.707107,0.707107,0,0")));
+    ASSERT_TRUE(Until([&] { return !angles.empty() && std::abs(angles.back().vector.z) > 1; }));
+    EXPECT_EQ(angles.size(), 1u);
 }
 }  // namespace fixposition
