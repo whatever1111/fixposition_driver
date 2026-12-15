@@ -82,6 +82,26 @@ RUN mkdir -p /w/ws/src && \
         cp -a /w/repo/${p} /w/ws/src/; \
     done
 
+# On Jazzy, ros-jazzy-fastcdr 2.2.6+ moved unsigned Cdr::serialize() overloads
+# out-of-line (e.g. _ZN8eprosima7fastcdr3Cdr9serializeEj), breaking forward ABI
+# compatibility with robots running fastcdr 2.2.5 (ROS Jazzy 2026-01 snapshot,
+# shipped on M20S). Struct layout is unchanged; compiling against 2.2.5 headers
+# emits only signed serialize() calls, which run on both 2.2.5 and 2.2.8+.
+RUN if [ "${ROS_DISTRO}" = "jazzy" ]; then \
+        arch="$(dpkg --print-architecture)"; \
+        case "${arch}" in \
+            arm64) deb="ros-jazzy-fastcdr_2.2.5-1noble.20260121.192454_arm64.deb" ;; \
+            amd64) deb="ros-jazzy-fastcdr_2.2.5-1noble.20260121.175748_amd64.deb" ;; \
+            *) echo "unsupported arch for fastcdr 2.2.5 pin: ${arch}" >&2; exit 1 ;; \
+        esac; \
+        url="http://snapshots.ros.org/jazzy/2026-01-28/ubuntu/pool/main/r/ros-jazzy-fastcdr/${deb}"; \
+        python3 -c 'import sys,urllib.request; urllib.request.urlretrieve(sys.argv[1], sys.argv[2])' "${url}" /tmp/fastcdr225.deb && \
+        dpkg-deb -x /tmp/fastcdr225.deb /tmp/fastcdr225 && \
+        rm -rf /opt/ros/jazzy/include/fastcdr && \
+        cp -a /tmp/fastcdr225/opt/ros/jazzy/include/fastcdr /opt/ros/jazzy/include/fastcdr && \
+        rm -rf /tmp/fastcdr225 /tmp/fastcdr225.deb; \
+    fi
+
 RUN source /opt/ros/${ROS_DISTRO}/setup.bash && cd /w/ws && \
     colcon build --install-base /opt/fixposition/install \
         --cmake-args -DCMAKE_BUILD_TYPE=Release \
@@ -101,6 +121,15 @@ RUN rm -rf /w/repo /w/sdk /w/ws /w/build_* && \
     find /opt/fixposition -type f \
         \( -name '*.h' -o -name '*.hpp' -o -name '*.hh' -o -name '*.hxx' \
         -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.a' \) -delete && \
+    if [ "${ROS_DISTRO}" = "jazzy" ]; then \
+        for so in /opt/fixposition/install/*/lib/*__rosidl_typesupport_fastrtps_*.so; do \
+            if nm -D "${so}" | grep -Eq ' U _ZN8eprosima7fastcdr3Cdr9serializeE(a|j|m|t|w|Pc|RKh)$'; then \
+                echo "fastcdr 2.2.6+ symbol in ${so} (breaks fastcdr 2.2.5 hosts):"; \
+                nm -D "${so}" | grep -E ' U _ZN8eprosima7fastcdr3Cdr9serializeE'; \
+                exit 1; \
+            fi; \
+        done; \
+    fi && \
     echo "${ROS_DISTRO}" > /opt/fixposition/.ros_distro
 
 COPY release/env.sh release/entrypoint.sh /opt/fixposition/
