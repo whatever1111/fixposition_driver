@@ -27,7 +27,7 @@
 # ============================================================================
 ARG ROS_DISTRO=foxy
 
-FROM ros:${ROS_DISTRO} AS compiled
+FROM ros:${ROS_DISTRO}-ros-base AS compiled
 ARG ROS_DISTRO
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
@@ -107,7 +107,7 @@ COPY release/env.sh release/entrypoint.sh /opt/fixposition/
 RUN chmod +x /opt/fixposition/env.sh /opt/fixposition/entrypoint.sh
 
 
-FROM ros:${ROS_DISTRO} AS runtime
+FROM ros:${ROS_DISTRO}-ros-base AS runtime
 ARG ROS_DISTRO
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 LABEL org.opencontainers.image.source="https://github.com/whatever1111/fixposition_driver"
@@ -116,8 +116,8 @@ LABEL org.opencontainers.image.description="M20 fixposition driver, binary-only 
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ros-${ROS_DISTRO}-rosbag2-cpp \
         ros-${ROS_DISTRO}-tf2-ros ros-${ROS_DISTRO}-tf2-eigen ros-${ROS_DISTRO}-tf2-geometry-msgs \
-        "$(if [ "${ROS_DISTRO}" = "foxy" ]; then echo libyaml-cpp0.6; else echo libyaml-cpp0.7; fi)" \
-        "$(if [ "${ROS_DISTRO}" = "foxy" ]; then echo libboost-date-time1.71.0; else echo libboost-date-time1.74.0; fi)" \
+        "$(case "${ROS_DISTRO}" in foxy) echo libyaml-cpp0.6 ;; humble) echo libyaml-cpp0.7 ;; *) echo libyaml-cpp0.8 ;; esac)" \
+        "$(case "${ROS_DISTRO}" in foxy) echo libboost-date-time1.71.0 ;; humble) echo libboost-date-time1.74.0 ;; *) echo libboost-date-time1.83.0 ;; esac)" \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/fixposition /opt/fixposition

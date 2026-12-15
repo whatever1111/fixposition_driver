@@ -20,6 +20,7 @@ on:
     tags:
       - 'foxy-v*'
       - 'humble-v*'
+      - 'jazzy-v*'
   workflow_dispatch:
     inputs:
       distro:
@@ -29,6 +30,7 @@ on:
         options:
           - foxy
           - humble
+          - jazzy
       version:
         description: 'Version (X.Y.Z) — the tag/release becomes <distro>-v<version>'
         required: true
@@ -110,10 +112,10 @@ jobs:
           mkdir -p stage
           docker cp "${cid}:/opt/fixposition" stage/fixposition-driver-m20
           docker rm "${cid}" > /dev/null
-          # On the robot (Foxy, native) drdds is a system package; shipping a
-          # second copy in the native tarball would shadow it. The docker image
-          # keeps its own vendored build and stays self-contained.
-          if [ "${DISTRO}" = "foxy" ]; then
+          # On the robot (Foxy M20, Jazzy M20S, native) drdds is a system package;
+          # shipping a second copy in the native tarball would shadow it. The docker
+          # image keeps its own vendored build and stays self-contained.
+          if [ "${DISTRO}" = "foxy" ] || [ "${DISTRO}" = "jazzy" ]; then
             rm -rf stage/fixposition-driver-m20/install/drdds
           fi
 
