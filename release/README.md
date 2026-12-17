@@ -30,9 +30,11 @@ The image is additionally pushed to
 internet access.
 
 Kept in the artifacts: shared libraries, executables, `.msg` interface
-definitions, launch/config share files, colcon environment scripts.
+definitions, sourceless compiled Python message bindings (`.pyc` + `.so`) for
+ROS interface packages, launch/config share files, colcon environment scripts.
 Stripped: `include/` trees, all C/C++ sources and headers, static libs,
-python bindings, cmake/pkg-config dev files.
+all `.py` source files (except colcon's `_local_setup_util*`), cmake/pkg-config
+dev files.
 
 GitHub auto-attaches "Source code (zip / tar.gz)" links to every release; that
 is a GitHub feature that cannot be disabled and is independent of the uploaded

@@ -10,8 +10,10 @@
 #              PROJ off, tests off) and the driver workspace (colcon, tests
 #              off), sources still in place.
 #   builder  — compiled, with the staged tree at /opt/fixposition pruned down
-#              to binaries: no headers, no C/C++ sources, no python bindings,
-#              no dev files.
+#              to binaries: no headers, no C/C++ sources, no dev files; ROS
+#              interface packages keep sourceless compiled Python bytecode
+#              (.pyc + C-extension .so) so ros2 CLI and Python probes work
+#              without shipping any .py source files.
 #   runtime  — ROS base + runtime libs, carrying ONLY the pruned /opt/fixposition.
 #              A guard step fails the build if anything source-like survived.
 #   test     — compiled + the fixposition_driver_m20 unit tests, built and run.
@@ -114,15 +116,33 @@ ARG ROS_DISTRO
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 # Prune to binaries only. What remains: shared libs, executables, msg/launch/
-# config share files, and colcon's generated environment scripts.
+# config share files, colcon's generated environment scripts, and sourceless
+# compiled Python bytecode (.pyc + C-extension .so) for ROS interface packages
+# so ros2 CLI and Python tools can deserialize messages with zero .py sources.
 RUN rm -rf /w/repo /w/sdk /w/ws /w/build_* && \
     find /opt/fixposition -depth -type d \
-        \( -name include -o -name 'python3*' -o -name cmake -o -name pkgconfig \) -exec rm -rf {} + && \
+        \( -name include -o -name cmake -o -name pkgconfig \) -exec rm -rf {} + && \
+    for pkgdir in /opt/fixposition/install/*; do \
+        [ -d "${pkgdir}" ] || continue; \
+        case "$(basename "${pkgdir}")" in \
+            fixposition_driver_msgs|rtcm_msgs|drdds) \
+                for pydir in "${pkgdir}"/lib/python3*; do \
+                    [ -d "${pydir}" ] || continue; \
+                    python3 -m compileall -b -q "${pydir}" || exit 1; \
+                    find "${pydir}" -depth -type d -name '__pycache__' -exec rm -rf {} + || exit 1; \
+                    find "${pydir}" -type f -name '*.py' -delete || exit 1; \
+                done ;; \
+            *) \
+                find "${pkgdir}" -depth -type d -name 'python3*' -exec rm -rf {} + || exit 1 ;; \
+        esac; \
+    done && \
     find /opt/fixposition -type f \
         \( -name '*.h' -o -name '*.hpp' -o -name '*.hh' -o -name '*.hxx' \
         -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' -o -name '*.a' \) -delete && \
     if [ "${ROS_DISTRO}" = "jazzy" ]; then \
-        for so in /opt/fixposition/install/*/lib/*__rosidl_typesupport_fastrtps_*.so; do \
+        for so in /opt/fixposition/install/*/lib/*__rosidl_typesupport_fastrtps_*.so \
+                  /opt/fixposition/install/*/lib/python3*/site-packages/*/*.so; do \
+            [ -f "${so}" ] || continue; \
             if nm -D "${so}" | grep -Eq ' U _ZN8eprosima7fastcdr3Cdr9serializeE(a|j|m|t|w|Pc|RKh)$'; then \
                 echo "fastcdr 2.2.6+ symbol in ${so} (breaks fastcdr 2.2.5 hosts):"; \
                 nm -D "${so}" | grep -E ' U _ZN8eprosima7fastcdr3Cdr9serializeE'; \
@@ -163,7 +183,12 @@ RUN bad="$(find /opt/fixposition \( -type d -name include \) -print -o \
     test -x "${exe}" && \
     if ldd "${exe}" | grep 'not found'; then echo "unresolved libraries"; exit 1; fi && \
     if ldd /opt/fixposition/install/fixposition_driver_m20/lib/libfixposition_driver_m20.so | grep 'not found'; then \
-        echo "unresolved libraries (m20)"; exit 1; fi
+        echo "unresolved libraries (m20)"; exit 1; fi && \
+    for so in /opt/fixposition/install/*/lib/python3*/site-packages/*/*.so; do \
+        [ -f "${so}" ] || continue; \
+        if ldd "${so}" | grep 'not found'; then echo "unresolved libraries (${so})"; exit 1; fi; \
+    done && \
+    python3 -c 'from fixposition_driver_msgs.msg import FpaOdomstatus, FpaOdomenu, FpaImu, Speed; from rtcm_msgs.msg import Message; from rosidl_runtime_py.utilities import get_message; assert get_message("fixposition_driver_msgs/msg/FpaOdomstatus") is FpaOdomstatus; assert get_message("fixposition_driver_msgs/msg/Speed") is Speed'
 
 # Config is the product's business (fslam etc.) — mount it, don't bake it:
 #   docker run --network host -v /path/to/your.yaml:/config/fixposition.yaml <image>
