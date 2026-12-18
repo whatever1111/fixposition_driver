@@ -48,8 +48,8 @@ the other one never takes its place.
 
 | Mode | Feed | Published | Stamp and velocity reference | Marks the RTK input | Odometry alive, initialized, counted |
 |---|---|---|---|---|---|
-| `fpa_odomenu` | the sensor's ENU output (`SENSOR_ENU`) | `/ODOM` and the handler alias | yes | yes | yes |
-| `subscribe` | the followed `/ODOM` (`SUBSCRIBED_ODOM`) | the handler alias | yes | yes | yes |
+| `fpa_odomenu` | the sensor's ENU output (`SENSOR_ENU`) | `/ODOM` | yes | yes | yes |
+| `subscribe` | the followed `/ODOM` (`SUBSCRIBED_ODOM`) | no | yes | yes | yes |
 | `subscribe` | the sensor's ENU output (`SENSOR_ENU`) | no | no | yes, when valid and finite | no |
 
 A sample from the followed feed that is marked invalid is dropped; one with a non-finite value is

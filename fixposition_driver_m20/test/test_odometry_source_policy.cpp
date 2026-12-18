@@ -101,8 +101,7 @@ Sample SensorSample(const double now) {
  */
 class Follower {
    public:
-    explicit Follower(const OdomSource mode, const bool alias_enabled = true)
-        : monitor{StatusTimeouts(), false}, mode_{mode}, alias_enabled_{alias_enabled} {}
+    explicit Follower(const OdomSource mode) : monitor{StatusTimeouts(), false}, mode_{mode} {}
 
     OdomInputAction Feed(const OdomFeed feed, const Sample& sample, const double now) {
         const OdomInputAction action = DecideOdomInput(mode_, feed, sample.valid, sample.Finite());
@@ -116,9 +115,7 @@ class Follower {
                 monitor.MarkError(StatusError::NUMERIC, now);
                 break;
             case OdomInputAction::SELECTED:
-                if (alias_enabled_) {
-                    alias_stamps.push_back(sample.stamp);
-                }
+                selected_stamps.push_back(sample.stamp);
                 reference_stamp = sample.stamp;
                 reference_velocity = sample.velocity;
                 have_reference = true;
@@ -145,18 +142,19 @@ class Follower {
     StatusSnapshot Status(const double now) const { return EncodeStatus(monitor.Compute(now)); }
 
     //! True while nothing has taken the selected path
-    bool Untouched() const { return alias_stamps.empty() && !have_reference && (count == 0) && !monitor.Initialized(); }
+    bool Untouched() const {
+        return selected_stamps.empty() && !have_reference && (count == 0) && !monitor.Initialized();
+    }
 
     StatusMonitor monitor;
-    std::vector<double> alias_stamps;  //!< stamps that went out on the handler alias
-    double reference_stamp = 0.0;      //!< the stamp the cloud and the status would take
-    double reference_velocity = 0.0;   //!< the velocity the deskew would use
+    std::vector<double> selected_stamps;  //!< stamps accepted on the selected odometry path
+    double reference_stamp = 0.0;         //!< the stamp the cloud and the status would take
+    double reference_velocity = 0.0;      //!< the velocity the deskew would use
     bool have_reference = false;
     uint64_t count = 0;
 
    private:
     OdomSource mode_;
-    bool alias_enabled_;
 };
 
 }  // namespace
@@ -229,7 +227,7 @@ TEST(OdometrySourcePolicyTest, HealthOnlyRequiresValidFinite) {
     EXPECT_EQ(follower.Status(1.0 + STEP).numeric_error, EXEC_ERROR);
     EXPECT_EQ(follower.Status(1.0 + STEP).total_status, TOTAL_LOST);
     EXPECT_EQ(follower.count, 1u);
-    EXPECT_EQ(follower.alias_stamps.size(), 1u);
+    EXPECT_EQ(follower.selected_stamps.size(), 1u);
     EXPECT_EQ(follower.reference_stamp, PipelineSample(1.0).stamp);
 }
 
@@ -241,43 +239,36 @@ TEST(OdometrySourcePolicyTest, InterleavingSelectsOnlyPipeline) {
         OdomFeed::SENSOR_ENU,      OdomFeed::SENSOR_ENU,      OdomFeed::SUBSCRIBED_ODOM, OdomFeed::SENSOR_ENU,
     };
 
-    // The handler alias being disabled changes what is published, not which feed is followed
-    for (const bool alias_enabled : {true, false}) {
-        Follower follower{OdomSource::SUBSCRIBE, alias_enabled};
-        std::vector<double> pipeline_stamps;
-        double last_pipeline_velocity = 0.0;
+    Follower follower{OdomSource::SUBSCRIBE};
+    std::vector<double> pipeline_stamps;
+    double last_pipeline_velocity = 0.0;
 
-        for (std::size_t ix = 0; ix < order.size(); ix++) {
-            const double now = 1.0 + (static_cast<double>(ix) * STEP);
-            if (order[ix] == OdomFeed::SUBSCRIBED_ODOM) {
-                Sample sample = PipelineSample(now);
-                sample.velocity = 0.5 + now;
-                EXPECT_EQ(follower.Feed(OdomFeed::SUBSCRIBED_ODOM, sample, now), OdomInputAction::SELECTED);
-                pipeline_stamps.push_back(sample.stamp);
-                last_pipeline_velocity = sample.velocity;
-            } else {
-                Sample sample = SensorSample(now);
-                sample.stamp = 500.0 - now;
-                EXPECT_EQ(follower.Feed(OdomFeed::SENSOR_ENU, sample, now), OdomInputAction::RTK_HEALTH_ONLY);
-            }
-
-            // After every sample, of either feed, the reference is the newest pipeline sample (or
-            // nothing, before the first one) and only pipeline samples have been counted
-            EXPECT_EQ(follower.have_reference, !pipeline_stamps.empty());
-            EXPECT_EQ(follower.count, pipeline_stamps.size());
-            if (!pipeline_stamps.empty()) {
-                EXPECT_EQ(follower.reference_stamp, pipeline_stamps.back());
-                EXPECT_EQ(follower.reference_velocity, last_pipeline_velocity);
-            }
-        }
-
-        if (alias_enabled) {
-            EXPECT_EQ(follower.alias_stamps, pipeline_stamps);
+    for (std::size_t ix = 0; ix < order.size(); ix++) {
+        const double now = 1.0 + (static_cast<double>(ix) * STEP);
+        if (order[ix] == OdomFeed::SUBSCRIBED_ODOM) {
+            Sample sample = PipelineSample(now);
+            sample.velocity = 0.5 + now;
+            EXPECT_EQ(follower.Feed(OdomFeed::SUBSCRIBED_ODOM, sample, now), OdomInputAction::SELECTED);
+            pipeline_stamps.push_back(sample.stamp);
+            last_pipeline_velocity = sample.velocity;
         } else {
-            EXPECT_TRUE(follower.alias_stamps.empty());
+            Sample sample = SensorSample(now);
+            sample.stamp = 500.0 - now;
+            EXPECT_EQ(follower.Feed(OdomFeed::SENSOR_ENU, sample, now), OdomInputAction::RTK_HEALTH_ONLY);
         }
-        EXPECT_EQ(pipeline_stamps.size(), 5u);
+
+        // After every sample, of either feed, the reference is the newest pipeline sample (or
+        // nothing, before the first one) and only pipeline samples have been counted
+        EXPECT_EQ(follower.have_reference, !pipeline_stamps.empty());
+        EXPECT_EQ(follower.count, pipeline_stamps.size());
+        if (!pipeline_stamps.empty()) {
+            EXPECT_EQ(follower.reference_stamp, pipeline_stamps.back());
+            EXPECT_EQ(follower.reference_velocity, last_pipeline_velocity);
+        }
     }
+
+    EXPECT_EQ(follower.selected_stamps, pipeline_stamps);
+    EXPECT_EQ(pipeline_stamps.size(), 5u);
 }
 
 TEST(OdometrySourcePolicyTest, SubscribeTimeoutWithSensorAlive) {
@@ -307,7 +298,7 @@ TEST(OdometrySourcePolicyTest, SubscribeTimeoutWithSensorAlive) {
 
     // The sensor did not take over anything on the way
     EXPECT_EQ(follower.count, pipeline_count);
-    EXPECT_EQ(follower.alias_stamps.size(), pipeline_count);
+    EXPECT_EQ(follower.selected_stamps.size(), pipeline_count);
     EXPECT_EQ(follower.reference_stamp, PipelineSample(stopped).stamp);
     EXPECT_EQ(follower.reference_velocity, PipelineSample(stopped).velocity);
 }
@@ -410,7 +401,7 @@ TEST(OdometrySourcePolicyTest, FpaModeKeepsSelectedPath) {
         EXPECT_EQ(follower.Feed(OdomFeed::SUBSCRIBED_ODOM, PipelineSample(now), now), OdomInputAction::IGNORE);
         EXPECT_EQ(follower.StatusAt(now), NORMAL);
     }
-    EXPECT_EQ(follower.alias_stamps, sensor_stamps);
+    EXPECT_EQ(follower.selected_stamps, sensor_stamps);
     EXPECT_EQ(follower.count, sensor_stamps.size());
     EXPECT_EQ(follower.reference_stamp, SensorSample(2.0).stamp);
     EXPECT_EQ(follower.reference_velocity, SensorSample(2.0).velocity);

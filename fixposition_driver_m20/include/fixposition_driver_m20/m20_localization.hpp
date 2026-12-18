@@ -148,9 +148,9 @@ class M20Localization {
      * @brief Feed one odometry sample in
      *
      * DecideOdomInput() (odometry_source_policy.hpp) decides what becomes of it. A sample from the
-     * mode's selected source is published (as /ODOM in positioning-only mode, on the handler alias
-     * in both), becomes the pose that stamps the other two topics and keeps the status alive. In
-     * SLAM mode the sensor's ENU output is not that source: it only marks the RTK input as arriving.
+     * mode's selected source is published as /ODOM in positioning-only mode, becomes the pose that
+     * stamps the other two topics and keeps the status alive. In SLAM mode the sensor's ENU output
+     * is not that source: it only marks the RTK input as arriving.
      *
      * @param[in] sample  the pose and velocity
      * @param[in] feed    where it came from: the driver's parser thread passes SENSOR_ENU for every
@@ -192,9 +192,7 @@ class M20Localization {
 
     // Publishers / subscribers
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
-    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr handler_odom_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr body_points_pub_;
-    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr handler_cloud_pub_;
     rclcpp::Publisher<drdds::msg::LocationStatus>::SharedPtr status_pub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr lidar_sub_;
     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;

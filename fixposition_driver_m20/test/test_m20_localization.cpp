@@ -109,6 +109,35 @@ TEST(M20LocalizationTest, SubscribesInitialPosesUnlessTheTopicIsEmpty) {
     EXPECT_FALSE(Subscribes(*disabled.node, "/initialpose"));
 }
 
+namespace {
+
+bool Publishes(const rclcpp::Node& publisher, const std::string& topic) {
+    const std::vector<rclcpp::TopicEndpointInfo> endpoints = publisher.get_publishers_info_by_topic(topic);
+    return std::any_of(endpoints.begin(), endpoints.end(), [&publisher](const rclcpp::TopicEndpointInfo& endpoint) {
+        return (endpoint.node_name() == publisher.get_name()) &&
+               (endpoint.node_namespace() == publisher.get_namespace());
+    });
+}
+
+}  // namespace
+
+TEST(M20LocalizationTest, RetiredHandlerAliasTopicsAreNeverPublished) {
+    const StartedModule mod;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!Publishes(*mod.node, "/ODOM") && (std::chrono::steady_clock::now() < deadline)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    ASSERT_TRUE(Publishes(*mod.node, "/ODOM"));
+    EXPECT_TRUE(Publishes(*mod.node, "/LOC_BODY_POINTS"));
+    EXPECT_TRUE(Publishes(*mod.node, "/LOCATION_STATUS"));
+    EXPECT_FALSE(Publishes(*mod.node, "/LIO_ODOM"));
+    EXPECT_FALSE(Publishes(*mod.node, "/cloud_nav"));
+    EXPECT_FALSE(mod.node->has_parameter("m20.handler_odom_topic"));
+    EXPECT_FALSE(mod.node->has_parameter("m20.handler_cloud_topic"));
+    EXPECT_FALSE(mod.node->has_parameter("m20.handler_depth"));
+}
+
 int main(int argc, char** argv) {
     rclcpp::init(argc, argv);
     ::testing::InitGoogleTest(&argc, argv);
